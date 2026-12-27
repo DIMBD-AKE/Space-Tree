@@ -77,6 +77,7 @@ enum Benchmark {
             report["disk_total_bytes"] = space.total
             report["disk_used_bytes"] = space.used
             report["disk_available_bytes"] = space.available
+            if let volumeUsed = space.volumeUsed { report["volume_used_bytes"] = volumeUsed }
             if let estimate = space.reclaimableEstimate { report["disk_reclaimable_estimate_bytes"] = estimate }
             if let estimate = space.estimatedUsed { report["disk_estimated_used_bytes"] = estimate }
         }

@@ -15,6 +15,26 @@ final class FileTreeTests: XCTestCase {
         XCTAssertEqual(DiskSpace(total: 500, available: 70, importantAvailable: 600).estimatedUsed, 0)
     }
 
+    func testWholeVolumeStorageKeepsScanAndOtherVolumesDistinct() throws {
+        let startup = DiskSpace(total: 500, available: 40, importantAvailable: 45,
+                                mountPath: "/System/Volumes/Data", volumeUsed: 410)
+        XCTAssertEqual(startup.estimatedUsed, 455)
+        XCTAssertEqual(startup.mappedCapacity, 460)
+        XCTAssertEqual(startup.otherContainerUsage, 50)
+        XCTAssertEqual(startup.unmappedUsage(scanned: 344), 116)
+        XCTAssertEqual(startup.unmappedUsage(scanned: 500), 0)
+
+        let external = DiskSpace(total: 1_000, available: 470, mountPath: "/Volumes/Test", volumeUsed: 96)
+        XCTAssertEqual(external.mappedCapacity, 96)
+        XCTAssertEqual(external.otherContainerUsage, 434)
+        XCTAssertEqual(external.unmappedUsage(scanned: 80), 16)
+
+        let live = try XCTUnwrap(DiskSpace.read(URL(fileURLWithPath: "/System/Volumes/Data")))
+        XCTAssertTrue(live.isStartupDisk)
+        XCTAssertGreaterThan(try XCTUnwrap(live.volumeUsed), 0)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(live.volumeUsed), live.used)
+    }
+
     @MainActor
     func testAllocatedStorageNavigationAndLiveRefresh() async throws {
         let fm = FileManager.default
@@ -41,6 +61,7 @@ final class FileTreeTests: XCTestCase {
         model.open(root)
         try await eventually { model.root?.logicalBytes == 196_611 && !model.isScanning }
         XCTAssertNotNil(model.diskSpace)
+        XCTAssertNil(model.volumeOverview)
         XCTAssertEqual(model.rows.map(\.name), ["nested", "ordinary", "linked", "sparse"])
         XCTAssertEqual(TreemapLayout.layout(model.rows, in: CGRect(x: 0, y: 0, width: 300, height: 200))
             .compactMap { $0.node?.name }, ["nested", "ordinary"])

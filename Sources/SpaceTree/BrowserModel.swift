@@ -5,21 +5,45 @@ struct DiskSpace {
     let total: Int64
     let available: Int64
     var importantAvailable: Int64? = nil
+    var mountPath = ""
+    var volumeUsed: Int64? = nil
+    var isStartupDisk: Bool { mountPath == "/System/Volumes/Data" }
     var used: Int64 { max(0, total - available) }
     var reclaimableEstimate: Int64? {
         guard let importantAvailable, importantAvailable >= 0 else { return nil }
         return max(0, min(total, importantAvailable) - available)
     }
     var estimatedUsed: Int64? { reclaimableEstimate.map { max(0, used - $0) } }
+    var mappedCapacity: Int64 { isStartupDisk ? used : volumeUsed ?? used }
+    var otherContainerUsage: Int64? { volumeUsed.map { max(0, used - $0) } }
+    func unmappedUsage(scanned: Int64) -> Int64 { max(0, mappedCapacity - scanned) }
+
     static func read(_ url: URL) -> DiskSpace? {
         var info = statfs()
         guard statfs(url.path, &info) == 0 else { return nil }
+        let mountPath = withUnsafeBytes(of: &info.f_mntonname) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
         var uncachedURL = url
         uncachedURL.removeCachedResourceValue(forKey: .volumeAvailableCapacityForImportantUsageKey)
         let resources = try? uncachedURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return DiskSpace(total: Int64(info.f_blocks) * Int64(info.f_bsize),
                          available: Int64(info.f_bavail) * Int64(info.f_bsize),
-                         importantAvailable: resources?.volumeAvailableCapacityForImportantUsage)
+                         importantAvailable: resources?.volumeAvailableCapacityForImportantUsage,
+                         mountPath: mountPath, volumeUsed: readVolumeUsage(mountPath))
+    }
+
+    private static func readVolumeUsage(_ path: String) -> Int64? {
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.volattr = ATTR_VOL_INFO | UInt32(ATTR_VOL_SPACEUSED)
+        var buffer = (UInt64(0), UInt64(0))
+        return withUnsafeMutableBytes(of: &buffer) { bytes in
+            guard getattrlist(path, &attributes, bytes.baseAddress, bytes.count, 0) == 0,
+                  bytes.load(as: UInt32.self) == 12 else { return nil }
+            let usage = bytes.loadUnaligned(fromByteOffset: 4, as: Int64.self)
+            return usage >= 0 ? usage : nil
+        }
     }
 }
 
@@ -58,6 +82,10 @@ final class BrowserModel: ObservableObject {
 
     var currentNode: FileNode? { root?.node(at: components[...]) }
     var currentURL: URL? { components.reduce(rootURL) { $0?.appendingPathComponent($1) } }
+    var volumeOverview: DiskSpace? {
+        guard components.isEmpty, let diskSpace, rootURL?.path == diskSpace.mountPath else { return nil }
+        return diskSpace
+    }
     var selectedNode: FileNode? { currentNode?.children.first { $0.name == selectedName } }
     var selectionURL: URL? {
         guard let name = selectedName else { return currentURL }
@@ -145,6 +173,18 @@ final class BrowserModel: ObservableObject {
         }
         if isScanning { pendingFullScan = true; token.cancel() }
         else { startScan(full: true) }
+    }
+
+    func refreshDiskSpace() {
+        guard !isScanning, let url = rootURL else { return }
+        let stamp = generation
+        worker.async { [weak self] in
+            let space = DiskSpace.read(url)
+            DispatchQueue.main.async {
+                guard let self, self.generation == stamp, !self.isScanning else { return }
+                self.diskSpace = space
+            }
+        }
     }
 
     func cancelScan() {

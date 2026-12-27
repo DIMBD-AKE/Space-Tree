@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for window in NSApp.windows { window.title = "Space Tree"; window.backgroundColor = NSColor(red: 0.055, green: 0.07, blue: 0.10, alpha: 1) }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationDidBecomeActive(_ notification: Notification) { model?.refreshDiskSpace() }
     func applicationWillTerminate(_ notification: Notification) { model?.shutdown() }
 }
 
@@ -169,24 +170,47 @@ struct BrowserView: View {
     }
 
     private func stats(_ node: FileNode) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+        let overview = model.volumeOverview
+        let macEstimate = overview?.isStartupDisk == true ? overview?.estimatedUsed : nil
+        let value = formatBytes(macEstimate ?? overview?.mappedCapacity ?? node.allocatedBytes)
+        let folderTitle = node.pendingFolderCount > 0 ? "폴더 사용 · 부분 결과" : "폴더 사용"
+        let diskTitle = overview?.isStartupDisk == true || overview?.volumeUsed == nil ? "디스크 점유" : "볼륨 사용"
+        return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("분석된 저장 공간" + (node.pendingFolderCount > 0 ? " · 부분 결과" : ""))
+                Text(macEstimate != nil ? "Mac 사용 공간 · 추정" : (overview != nil ? diskTitle : folderTitle))
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.muted)
-                Text(formatBytes(node.allocatedBytes)).font(.system(size: 30, weight: .medium, design: .rounded)).tracking(-1)
-                    .monospacedDigit().modifier(ValueTransition(value: formatBytes(node.allocatedBytes)))
-                    .fixedSize(horizontal: true, vertical: false)
-            }.help("이 폴더에서 읽은 파일의 디스크 할당량 합계입니다. APFS 공유 블록과 접근 제한으로 macOS의 디스크 전체 사용량과 차이가 날 수 있습니다.")
+                Text(value).font(.system(size: 30, weight: .medium, design: .rounded)).tracking(-1)
+                    .monospacedDigit().modifier(ValueTransition(value: value)).fixedSize(horizontal: true, vertical: false)
+                if let overview {
+                    Text("전체 \(formatBytes(overview.total))").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                }
+            }.help(macEstimate != nil
+                ? "전체 용량에서 macOS가 회수 예상 공간을 포함해 계산한 사용 가능 공간을 뺀 추정치입니다."
+                : "현재 화면 범위의 저장 공간 사용량입니다.")
             Rectangle().fill(Theme.line).frame(width: 1, height: 46)
-            statCard("파일", value: node.fileCount.formatted())
-            statCard("하위 폴더", value: max(0, node.folderCount - 1).formatted())
+            if let overview {
+                let pending = node.pendingFolderCount > 0
+                statCard(pending ? "스캔한 파일 · 부분" : "스캔한 파일", value: formatBytes(node.allocatedBytes))
+                if let volumeUsed = overview.volumeUsed {
+                    let difference = volumeUsed - node.allocatedBytes
+                    statCard(!pending && difference < 0 ? "볼륨보다 큰 파일 합계" : "볼륨 내 미집계",
+                             value: pending ? "분석 중" : formatBytes(abs(difference)))
+                        .help("macOS가 보고한 볼륨 사용량 \(formatBytes(volumeUsed))과 스캔한 파일 합계의 차이입니다. 접근 제한, 파일시스템 메타데이터, 스냅샷, 공유 블록 등이 영향을 줍니다.")
+                }
+                if let other = overview.otherContainerUsage, other > 0 {
+                    statCard("컨테이너의 기타 공간", value: formatBytes(other))
+                        .help("같은 컨테이너의 다른 볼륨과 공용 메타데이터에 쓰인 공간입니다.")
+                }
+            } else {
+                statCard("파일", value: node.fileCount.formatted())
+                statCard("하위 폴더", value: max(0, node.folderCount - 1).formatted())
+                if let space = model.diskSpace {
+                    statCard("볼륨 사용", value: space.volumeUsed.map(formatBytes) ?? "확인 불가")
+                }
+            }
             if let space = model.diskSpace {
-                statCard("디스크 전체 사용", value: formatBytes(space.used))
-                    .help("현재 비어 있는 공간을 제외한 전체 사용량입니다. 총 \(formatBytes(space.total)) · 빈 공간 \(formatBytes(space.available)). 다른 볼륨과 접근 불가 영역을 포함합니다.")
-                statCard("macOS 사용 · 추정", value: space.estimatedUsed.map(formatBytes) ?? "확인 불가")
-                    .help("macOS가 회수 예상 공간을 여유로 취급하는 기준의 사용량입니다. 시스템 설정의 표시와 시점·계산 기준에 따라 다를 수 있습니다.")
                 statCard("디스크 회수 예상", value: space.reclaimableEstimate.map(formatBytes) ?? "확인 불가")
-                    .help("macOS가 비필수·캐시 자원 등을 정리해 추가로 확보할 수 있다고 추정한 디스크 전체 공간입니다. 현재 탐색 중인 폴더의 용량과는 별개입니다.")
+                    .help("macOS가 캐시 등을 정리해 추가 확보할 수 있다고 추정한 공간입니다. 회수 예상이 포함된 사용량은 \(space.estimatedUsed.map(formatBytes) ?? "확인 불가")입니다.")
             }
         }.padding(.horizontal, 28).padding(.top, 10).padding(.bottom, 20)
     }
@@ -207,17 +231,15 @@ struct BrowserView: View {
     private func explorer(_ node: FileNode) -> some View {
         HSplitView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("공간 지도").font(.system(size: 12, weight: .semibold))
-                if model.rows.contains(where: { $0.allocatedBytes > 0 }) {
-                    TreemapView(nodes: model.rows, scope: model.currentURL, selected: model.selectedName,
-                        activate: model.enter, reveal: { model.reveal($0) })
-                } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: node.isPendingScan ? "hourglass" : (model.query.isEmpty ? "folder" : "magnifyingglass")).font(.system(size: 30))
-                        Text(node.isPendingScan ? "이 폴더를 분석하고 있습니다" : (model.query.isEmpty ? "표시할 용량이 없습니다" : "일치하는 항목이 없습니다"))
-                        Text(node.isPendingScan ? "분석이 끝난 폴더는 바로 탐색할 수 있습니다." : "빈 파일과 폴더도 오른쪽 목록에서 탐색할 수 있습니다.").font(.system(size: 11))
-                    }.foregroundStyle(Theme.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack {
+                    Text("공간 지도").font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    if model.volumeOverview?.isStartupDisk == true {
+                        Link("Mac 저장 공간 열기", destination: URL(string: "x-apple.systempreferences:com.apple.settings.Storage")!)
+                            .font(.system(size: 10))
+                    }
                 }
+                storageMap(node)
                 HStack(spacing: 14) {
                     ForEach(FileCategory.allCases, id: \.self) { category in
                         HStack(spacing: 4) {
@@ -255,6 +277,44 @@ struct BrowserView: View {
         }.background(Theme.panel.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line))
             .padding(.horizontal, 28).padding(.bottom, 18)
+    }
+
+    private func storageMap(_ node: FileNode) -> some View {
+        let capacity = model.volumeOverview?.mappedCapacity ?? 0
+        let unmapped = node.pendingFolderCount == 0 && model.query.isEmpty
+            ? (model.volumeOverview?.unmappedUsage(scanned: node.allocatedBytes) ?? 0) : 0
+        return GeometryReader { geometry in
+            let gapHeight = capacity > 0 ? geometry.size.height * CGFloat(unmapped) / CGFloat(capacity) : 0
+            VStack(spacing: 0) {
+                if gapHeight < geometry.size.height {
+                    fileMap(node).frame(height: geometry.size.height - gapHeight)
+                }
+                if unmapped > 0 {
+                    let label = "스캔 외 사용 공간 \(formatBytes(unmapped))"
+                    RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08))
+                        .overlay {
+                            if gapHeight >= 22 {
+                                Text(label).font(.system(size: 11)).foregroundStyle(Theme.muted)
+                            }
+                        }.frame(height: gapHeight)
+                        .accessibilityLabel(label)
+                        .help("macOS가 보고한 실제 점유 공간 중 지도에서 파일로 나타낼 수 없는 차이입니다.")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func fileMap(_ node: FileNode) -> some View {
+        if model.rows.contains(where: { $0.allocatedBytes > 0 }) {
+            TreemapView(nodes: model.rows, scope: model.currentURL, selected: model.selectedName,
+                        activate: model.enter, reveal: { model.reveal($0) })
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: node.isPendingScan ? "hourglass" : (model.query.isEmpty ? "folder" : "magnifyingglass")).font(.system(size: 30))
+                Text(node.isPendingScan ? "이 폴더를 분석하고 있습니다" : (model.query.isEmpty ? "표시할 용량이 없습니다" : "일치하는 항목이 없습니다"))
+                Text(node.isPendingScan ? "분석이 끝난 폴더는 바로 탐색할 수 있습니다." : "빈 파일과 폴더도 오른쪽 목록에서 탐색할 수 있습니다.").font(.system(size: 11))
+            }.foregroundStyle(Theme.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     private var status: some View {

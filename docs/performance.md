@@ -1,5 +1,15 @@
 # Space Tree 성능 검증
 
+## 시스템 설정과 볼륨·파일 합계 비교 — 2026-12-27
+
+같은 시점에 Mac 시스템 설정은 494.38GB 중 455.39GB 사용으로 표시했습니다. 커널의 APFS 컨테이너 점유는 약 456.77GB였고, Foundation에서 회수 예상 공간까지 사용 가능으로 계산하면 약 455.58GB였습니다. 시스템 설정과 공개 API 추정치 사이에는 약 0.19GB 차이가 관찰됐습니다. [Apple 저장 공간 설명](https://support.apple.com/ko-kr/guide/mac-help/mchl3d437fbc/mac), [Apple 가용 공간 API](https://developer.apple.com/documentation/foundation/urlresourcevalues/volumeavailablecapacityforimportantusage)
+
+Data 볼륨의 실제 점유는 약 409.49GB였습니다. 이전 스캔의 파일 합산 343.83GB와 약 65.66GB 차이가 있었습니다. Data 외에는 System 14.09GB, Preboot 19.14GB, Recovery 3.01GB, VM 10.74GB 등이 관찰됐습니다. VM과 빈 공간은 측정 사이에도 변했습니다. Data 스냅샷은 조회 시점에 없었으며 볼륨과 스캔의 차이 전부를 단일 원인으로 분류할 근거는 없었습니다.
+
+시동 디스크 요약은 Foundation 기반 사용량 추정치를, 지도는 실제 컨테이너 점유를 기준으로 스캔 외 면적을 표시합니다. 별도의 볼륨에서는 `ATTR_VOL_SPACEUSED`를 사용합니다. 같은 외장 컨테이너의 SSD 볼륨은 약 96.58GB를 점유했고, 기존 컨테이너 단위 계산은 약 529.30GB였습니다. [Apple 파일 속성 문서](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlist.2)
+
+최종 로컬 앱의 실제 창에서 추정 사용 454.51GB, 스캔 파일 343.86GB, 볼륨 내 미집계 65.65GB, 컨테이너의 기타 공간 46.19GB를 확인했습니다. 지도에는 스캔 외 사용 공간 111.84GB가 표시됐고, 바로가기로 연 시스템 설정은 454.35GB를 표시했습니다.
+
 ## 내장 디스크의 APFS 복제본 중복 집계 — 2026-12-27
 
 내장 Data 볼륨을 Release 빌드로 `--parallelism 4 --single-pass --observe-progress` 조건에서 읽었습니다. Chrome 코드 서명 캐시의 대표 프레임워크 파일 1,366개가 APFS 데이터 스트림 6개에 대응했습니다. 256 KiB 이상 할당된 APFS 파일에 대해 같은 데이터 스트림의 데이터 포크를 한 경로에만 집계합니다. 작은 복제본이나 부분 공유 블록의 크기는 폴더별 합계에 남을 수 있습니다. [Apple 파일 속성 문서](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlist.2)
