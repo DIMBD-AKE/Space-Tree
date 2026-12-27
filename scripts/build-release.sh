@@ -43,7 +43,7 @@ trap 'rm -rf "$stage"' EXIT
 ditto "$app" "$stage/Space Tree.app"
 ln -s /Applications "$stage/Applications"
 hdiutil create -volname 'Space Tree' -srcfolder "$stage" -format UDZO -ov "$dmg"
-codesign --force --sign "$identity" --timestamp "$dmg"
+codesign --force --sign "$identity" --options runtime --timestamp "$dmg"
 notarize "$dmg" dist/dmg-notarization.json
 xcrun stapler staple "$dmg"
 xcrun stapler validate "$dmg"
