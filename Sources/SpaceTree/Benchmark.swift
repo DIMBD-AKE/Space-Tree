@@ -147,14 +147,17 @@ enum Benchmark {
         var files: [FileNode] = [], stack = [snapshot]
         while let node = stack.popLast() {
             if node.isDirectory { stack.append(contentsOf: node.children) }
+            // Generated fixtures are sparse, so use synthetic weights to exercise layout at the same scale.
+            else if supplied == nil { files.append(FileNode(name: node.name, allocated: node.logicalBytes)) }
             else { files.append(node) }
         }
-        files.sort { $0.logicalBytes > $1.logicalBytes }
+        files.sort { $0.allocatedBytes > $1.allocatedBytes }
+        report["layout_weights"] = supplied == nil ? "synthetic" : "allocated_bytes"
         var layout: [Double] = []
         var tileCount = 0
         for _ in 0..<runs * 10 {
             let (tiles, elapsed) = milliseconds {
-                TreemapLayout.layout(files, metric: .logical, in: CGRect(x: 0, y: 0, width: 1000, height: 700))
+                TreemapLayout.layout(files, in: CGRect(x: 0, y: 0, width: 1000, height: 700))
             }
             tileCount = tiles.count
             layout.append(elapsed)
@@ -162,11 +165,11 @@ enum Benchmark {
         report["layout"] = stats(layout)
         report["drawn_tiles"] = tileCount
         let bounds = CGRect(x: 0, y: 0, width: 1000, height: 700)
-        let oldTiles = TreemapLayout.layout(files, metric: .logical, in: bounds)
+        let oldTiles = TreemapLayout.layout(files, in: bounds)
         var changed = Array(files.prefix(TreemapLayout.tileLimit))
-        if let first = changed.first { changed[0] = FileNode(name: first.name, logical: first.logicalBytes / 2) }
-        changed.sort { $0.logicalBytes > $1.logicalBytes }
-        let newTiles = TreemapLayout.layout(changed, metric: .logical, in: bounds)
+        if let first = changed.first { changed[0] = FileNode(name: first.name, allocated: first.allocatedBytes / 2) }
+        changed.sort { $0.allocatedBytes > $1.allocatedBytes }
+        let newTiles = TreemapLayout.layout(changed, in: bounds)
         let pairs = TreemapLayout.transition(from: oldTiles, to: newTiles)
         var frames: [Double] = []
         for frame in 0..<runs * 60 {
@@ -212,9 +215,10 @@ enum Benchmark {
         var children: [FileNode] = []
         for child in urls {
             let values = try child.resourceValues(forKeys: keys)
-            if values.isDirectory == true && values.isSymbolicLink != true { children.append(try foundationScan(child)) }
+            if values.isSymbolicLink == true { children.append(FileNode(name: child.lastPathComponent, isLink: true)) }
+            else if values.isDirectory == true { children.append(try foundationScan(child)) }
             else {
-                children.append(FileNode(name: child.lastPathComponent, isLink: values.isSymbolicLink == true,
+                children.append(FileNode(name: child.lastPathComponent,
                     logical: Int64(values.fileSize ?? 0), allocated: Int64(values.fileAllocatedSize ?? 0)))
             }
         }

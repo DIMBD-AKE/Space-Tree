@@ -42,15 +42,15 @@ enum TreemapLayout {
 
     // Balanced binary partition uses prefix sums: O(n) preparation, O(k log n) layout.
     // ponytail: cap drawing at 1,200 cells; all entries remain in the virtualized file list.
-    static func layout(_ sortedNodes: [FileNode], metric: SizeMetric, in bounds: CGRect) -> [TreeTile] {
+    static func layout(_ sortedNodes: [FileNode], in bounds: CGRect) -> [TreeTile] {
         guard bounds.width > 0, bounds.height > 0 else { return [] }
-        let positive = sortedNodes.filter { $0.bytes(metric) > 0 }
+        let positive = sortedNodes.filter { $0.allocatedBytes > 0 }
         guard !positive.isEmpty else { return [] }
         let visibleCount = min(positive.count, tileLimit)
         let hasGroup = positive.count > tileLimit
         let individualCount = hasGroup ? visibleCount - 1 : visibleCount
-        var weights = positive.prefix(individualCount).map { Double($0.bytes(metric)) }
-        if hasGroup { weights.append(positive.dropFirst(individualCount).reduce(0) { $0 + Double($1.bytes(metric)) }) }
+        var weights = positive.prefix(individualCount).map { Double($0.allocatedBytes) }
+        if hasGroup { weights.append(positive.dropFirst(individualCount).reduce(0) { $0 + Double($1.allocatedBytes) }) }
         var prefix = [0.0]
         prefix.reserveCapacity(weights.count + 1)
         for weight in weights { prefix.append(prefix.last! + weight) }

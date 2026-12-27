@@ -171,12 +171,12 @@ struct BrowserView: View {
     private func stats(_ node: FileNode) -> some View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(model.metric.rawValue + (node.pendingFolderCount > 0 ? " · 부분 결과" : ""))
+                Text("분석된 저장 공간" + (node.pendingFolderCount > 0 ? " · 부분 결과" : ""))
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.muted)
-                Text(formatBytes(node.bytes(model.metric))).font(.system(size: 30, weight: .medium, design: .rounded)).tracking(-1)
-                    .monospacedDigit().modifier(ValueTransition(value: formatBytes(node.bytes(model.metric))))
+                Text(formatBytes(node.allocatedBytes)).font(.system(size: 30, weight: .medium, design: .rounded)).tracking(-1)
+                    .monospacedDigit().modifier(ValueTransition(value: formatBytes(node.allocatedBytes)))
                     .fixedSize(horizontal: true, vertical: false)
-            }
+            }.help("이 폴더에서 읽은 파일의 디스크 할당량 합계입니다. APFS 공유 블록과 접근 제한으로 macOS의 디스크 전체 사용량과 차이가 날 수 있습니다.")
             Rectangle().fill(Theme.line).frame(width: 1, height: 46)
             statCard("파일", value: node.fileCount.formatted())
             statCard("하위 폴더", value: max(0, node.folderCount - 1).formatted())
@@ -207,16 +207,9 @@ struct BrowserView: View {
     private func explorer(_ node: FileNode) -> some View {
         HSplitView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("공간 지도").font(.system(size: 12, weight: .semibold))
-                    Spacer()
-                    Picker("면적 기준", selection: $model.metric) {
-                        ForEach(SizeMetric.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented).controlSize(.small).frame(width: 200)
-                        .help("폴더를 클릭하면 내부로 진입합니다. 파일 크기는 파일의 길이, 할당 크기는 파일에 보고된 디스크 블록의 합계입니다. 공유 블록 때문에 실제 회수되는 공간과 다를 수 있습니다.")
-                }
-                if model.rows.contains(where: { $0.bytes(model.metric) > 0 }) {
-                    TreemapView(nodes: model.rows, scope: model.currentURL, metric: model.metric, selected: model.selectedName,
+                Text("공간 지도").font(.system(size: 12, weight: .semibold))
+                if model.rows.contains(where: { $0.allocatedBytes > 0 }) {
+                    TreemapView(nodes: model.rows, scope: model.currentURL, selected: model.selectedName,
                         activate: model.enter, reveal: { model.reveal($0) })
                 } else {
                     VStack(spacing: 12) {
@@ -254,7 +247,7 @@ struct BrowserView: View {
                     Spacer()
                     Text("용량 ↓")
                 }.font(.system(size: 9)).foregroundStyle(Theme.muted).padding(.horizontal, 18).padding(.bottom, 8)
-                FileListView(nodes: model.rows, metric: model.metric, selected: model.selectedName,
+                FileListView(nodes: model.rows, selected: model.selectedName,
                     select: { model.selectedName = $0?.name }, activate: model.enter, reveal: { model.reveal($0) })
                 Text("폴더는 더블 클릭 또는 Return으로 진입")
                     .font(.system(size: 9)).foregroundStyle(Theme.muted).padding(12)

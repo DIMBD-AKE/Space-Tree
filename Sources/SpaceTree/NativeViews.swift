@@ -31,7 +31,6 @@ extension FileCategory {
 struct TreemapView: NSViewRepresentable {
     let nodes: [FileNode]
     let scope: URL?
-    let metric: SizeMetric
     let selected: String?
     let activate: (FileNode) -> Void
     let reveal: (FileNode) -> Void
@@ -40,10 +39,9 @@ struct TreemapView: NSViewRepresentable {
     func updateNSView(_ view: TreemapCanvas, context: Context) {
         view.activate = activate
         view.reveal = reveal
-        if scope != view.scope || metric != view.metric || nodes.count != view.nodes.count || zip(nodes, view.nodes).contains(where: { $0 !== $1 }) {
+        if scope != view.scope || nodes.count != view.nodes.count || zip(nodes, view.nodes).contains(where: { $0 !== $1 }) {
             view.scope = scope
             view.nodes = nodes
-            view.metric = metric
             view.needsLayout = true
         }
         if view.selected != selected { view.selected = selected; view.needsDisplay = true }
@@ -53,7 +51,6 @@ struct TreemapView: NSViewRepresentable {
 final class TreemapCanvas: NSView {
     var nodes: [FileNode] = []
     var scope: URL?
-    var metric: SizeMetric = .logical
     var selected: String?
     var activate: ((FileNode) -> Void)?
     var reveal: ((FileNode) -> Void)?
@@ -75,7 +72,7 @@ final class TreemapCanvas: NSView {
 
     override func layout() {
         super.layout()
-        let next = TreemapLayout.layout(nodes, metric: metric, in: bounds.insetBy(dx: 1, dy: 1))
+        let next = TreemapLayout.layout(nodes, in: bounds.insetBy(dx: 1, dy: 1))
         let animate = !tiles.isEmpty && scope == lastScope && bounds.size == lastSize
             && window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         animation?.stop()
@@ -253,7 +250,6 @@ private final class TileAccessibility: NSAccessibilityElement {
 
 struct FileListView: NSViewRepresentable {
     let nodes: [FileNode]
-    let metric: SizeMetric
     let selected: String?
     let select: (FileNode?) -> Void
     let activate: (FileNode) -> Void
@@ -300,10 +296,9 @@ struct FileListView: NSViewRepresentable {
         coordinator.select = select
         coordinator.activate = activate
         coordinator.reveal = reveal
-        let changed = coordinator.metric != metric || coordinator.nodes.count != nodes.count
+        let changed = coordinator.nodes.count != nodes.count
             || zip(coordinator.nodes, nodes).contains { $0 !== $1 }
         coordinator.nodes = nodes
-        coordinator.metric = metric
         coordinator.updating = true
         if changed { coordinator.table?.reloadData() }
         if let selected, let index = nodes.firstIndex(where: { $0.name == selected }) {
@@ -315,7 +310,6 @@ struct FileListView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         weak var table: NSTableView?
         var nodes: [FileNode] = []
-        var metric: SizeMetric = .logical
         var updating = false
         var select: ((FileNode?) -> Void)?
         var activate: ((FileNode) -> Void)?
@@ -339,14 +333,19 @@ struct FileListView: NSViewRepresentable {
             let isName = tableColumn?.identifier.rawValue == "name"
             let identifier = NSUserInterfaceItemIdentifier(isName ? "nameCell" : "sizeCell")
             let cell = tableView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView ?? makeCell(identifier, isName: isName)
-            cell.textField?.stringValue = isName ? node.name : (node.isPendingScan && node.bytes(metric) == 0 ? "분석 중" : formatBytes(node.bytes(metric)) + (node.pendingFolderCount > 0 ? "…" : ""))
+            let excluded = node.isVolumeBoundary ? "다른 볼륨" : (node.isLink ? "심볼릭 링크" : nil)
+            let size = node.isPendingScan && node.allocatedBytes == 0 ? "분석 중"
+                : formatBytes(node.allocatedBytes) + (node.pendingFolderCount > 0 ? "…" : "")
+            cell.textField?.stringValue = isName ? node.name : (excluded ?? size)
             cell.textField?.textColor = isName ? .labelColor : .secondaryLabelColor
             if isName {
                 let category = FileCategory.of(node)
-                cell.imageView?.image = NSImage(systemSymbolName: node.isLink ? "link" : category.icon, accessibilityDescription: category.rawValue)
+                let icon = node.isVolumeBoundary ? "externaldrive" : (node.isLink ? "link" : category.icon)
+                cell.imageView?.image = NSImage(systemSymbolName: icon, accessibilityDescription: excluded ?? category.rawValue)
                 cell.imageView?.contentTintColor = category.nsColor
             }
-            cell.toolTip = node.name + (node.ownError == 0 ? "" : "\n읽기 권한이 없습니다.")
+            cell.toolTip = node.name + (excluded.map { "\n\($0) · 용량 합계에서 제외" }
+                ?? (node.ownError == 0 ? "" : "\n읽기 권한이 없습니다."))
             return cell
         }
         private func makeCell(_ identifier: NSUserInterfaceItemIdentifier, isName: Bool) -> NSTableCellView {

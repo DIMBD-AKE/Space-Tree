@@ -30,7 +30,6 @@ final class BrowserModel: ObservableObject {
     @Published private(set) var components: [String] = []
     @Published private(set) var rows: [FileNode] = []
     @Published var selectedName: String?
-    @Published var metric: SizeMetric = .logical { didSet { updateRows() } }
     @Published var query = "" { didSet { scheduleSearch() } }
     @Published private(set) var isScanning = false
     @Published private(set) var isWatching = false
@@ -191,14 +190,10 @@ final class BrowserModel: ObservableObject {
         rowGeneration += 1
         let stamp = rowGeneration
         let children = currentNode?.children ?? []
-        let metric = metric
         let query = query
-        if query.isEmpty && metric == .logical { rows = children; return }
+        if query.isEmpty { rows = children; return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var nodes = query.isEmpty ? children : children.filter { $0.name.localizedStandardContains(query) }
-            if metric != .logical {
-                nodes.sort { $0.bytes(metric) == $1.bytes(metric) ? $0.name < $1.name : $0.bytes(metric) > $1.bytes(metric) }
-            }
+            let nodes = children.filter { $0.name.localizedStandardContains(query) }
             DispatchQueue.main.async {
                 guard let self, self.rowGeneration == stamp else { return }
                 self.rows = nodes

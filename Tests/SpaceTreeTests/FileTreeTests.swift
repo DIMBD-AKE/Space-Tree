@@ -16,7 +16,7 @@ final class FileTreeTests: XCTestCase {
     }
 
     @MainActor
-    func testSizeMetricsNavigationAndLiveRefresh() async throws {
+    func testAllocatedStorageNavigationAndLiveRefresh() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("spacetree-navigation-\(UUID().uuidString)")
         let folder = root.appendingPathComponent("nested")
@@ -25,6 +25,12 @@ final class FileTreeTests: XCTestCase {
         let cache = folder.appendingPathComponent("cache")
         try Data(repeating: 0x53, count: 65_536).write(to: cache)
         try Data([1, 2, 3]).write(to: root.appendingPathComponent("ordinary"))
+        let sparse = root.appendingPathComponent("sparse")
+        XCTAssertTrue(fm.createFile(atPath: sparse.path, contents: Data()))
+        let handle = try FileHandle(forWritingTo: sparse)
+        try handle.truncate(atOffset: 131_072)
+        try handle.close()
+        try fm.createSymbolicLink(at: root.appendingPathComponent("linked"), withDestinationURL: folder)
         let previousFolder = UserDefaults.standard.object(forKey: "lastFolder")
         let model = BrowserModel()
         defer {
@@ -33,11 +39,14 @@ final class FileTreeTests: XCTestCase {
             else { UserDefaults.standard.removeObject(forKey: "lastFolder") }
         }
         model.open(root)
-        try await eventually { model.root?.logicalBytes == 65_539 && !model.isScanning }
-        XCTAssertEqual(SizeMetric.allCases, [.logical, .allocated])
+        try await eventually { model.root?.logicalBytes == 196_611 && !model.isScanning }
         XCTAssertNotNil(model.diskSpace)
-        model.metric = .allocated
-        try await eventually { Set(model.rows.map(\.name)) == ["nested", "ordinary"] }
+        XCTAssertEqual(model.rows.map(\.name), ["nested", "ordinary", "linked", "sparse"])
+        XCTAssertEqual(TreemapLayout.layout(model.rows, in: CGRect(x: 0, y: 0, width: 300, height: 200))
+            .compactMap { $0.node?.name }, ["nested", "ordinary"])
+        let link = try XCTUnwrap(model.rows.first { $0.isLink })
+        model.enter(link)
+        XCTAssertTrue(model.components.isEmpty)
         if let snapshotPath = ProcessInfo.processInfo.environment["SPACETREE_UI_SNAPSHOT"] {
             // Render a test-owned view offscreen; no interaction with the user's app/window.
             _ = NSApplication.shared
@@ -55,11 +64,39 @@ final class FileTreeTests: XCTestCase {
         model.enter(model.rows.first { $0.name == "nested" }!)
         try await eventually { model.rows.map(\.name) == ["cache"] }
         try Data(repeating: 0x53, count: 131_072).write(to: cache)
-        try await eventually { model.root?.logicalBytes == 131_075 && !model.isScanning }
+        try await eventually { model.root?.logicalBytes == 262_147 && !model.isScanning }
         try await eventually { model.rows.first?.logicalBytes == 131_072 }
-        XCTAssertEqual(model.currentNode?.bytes(.logical), 131_072)
-        XCTAssertGreaterThan(model.currentNode?.bytes(.allocated) ?? 0, 0)
+        XCTAssertEqual(model.currentNode?.logicalBytes, 131_072)
+        XCTAssertGreaterThan(model.currentNode?.allocatedBytes ?? 0, 0)
         XCTAssertEqual(model.components, ["nested"])
+    }
+
+    func testAPFSClonesAreCountedOnceAcrossScansAndRefreshes() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let a = root.appendingPathComponent("a")
+        let b = root.appendingPathComponent("b")
+        try fm.createDirectory(at: a, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: b, withIntermediateDirectories: true)
+        let original = a.appendingPathComponent("original")
+        let copy = b.appendingPathComponent("copy")
+        try Data(repeating: 0x53, count: 512 * 1024).write(to: original)
+        let initial = try FileScanner.scan(root).root
+        guard clonefile(original.path, copy.path, 0) == 0 else { throw XCTSkip("Requires APFS clone support: \(errno)") }
+        let serial = try FileScanner.scan(root, parallelism: 1).root
+        let parallel = try FileScanner.scan(root, partialInterval: 0, partial: { snapshot in
+            XCTAssertLessThanOrEqual(snapshot.allocatedBytes, initial.allocatedBytes)
+        }).root
+        let added = try FileScanner.refresh(initial, at: root, paths: [b.path], token: ScanToken()).root
+        for scanned in [serial, parallel, added] {
+            XCTAssertEqual(scanned.logicalBytes, initial.logicalBytes * 2)
+            XCTAssertEqual(scanned.allocatedBytes, initial.allocatedBytes)
+            XCTAssertEqual(scanned.node(at: ["b", "copy"][...])?.allocatedBytes, 0)
+        }
+        try fm.removeItem(at: original)
+        let removed = try FileScanner.refresh(added, at: root, paths: [a.path], token: ScanToken()).root
+        XCTAssertEqual(removed.node(at: ["b", "copy"][...])?.allocatedBytes, initial.allocatedBytes)
     }
 
     func testRefreshContinuesPastPreviouslyUnreadableDirectory() throws {
@@ -115,8 +152,17 @@ final class FileTreeTests: XCTestCase {
         let result = try FileScanner.scan(parent)
         let boundaries = result.root.children.filter { $0.isVolumeBoundary }
         guard !boundaries.isEmpty else { throw XCTSkip("No mounted simulator volumes") }
-        XCTAssertTrue(boundaries.allSatisfy { $0.children.isEmpty })
+        XCTAssertTrue(boundaries.allSatisfy { $0.children.isEmpty && $0.allocatedBytes == 0 })
         XCTAssertGreaterThan(result.root.excludedVolumeCount, 0)
+        let boundary = try XCTUnwrap(boundaries.first)
+        let mount = parent.appendingPathComponent(boundary.name)
+        let stale = FileNode(name: result.root.name, isDirectory: true,
+                             children: [FileNode(name: boundary.name, isDirectory: true)])
+        let refreshed = try FileScanner.refresh(stale, at: parent, paths: [mount.path], token: ScanToken()).root
+        XCTAssertEqual(refreshed.node(at: [boundary.name][...])?.isVolumeBoundary, true)
+        XCTAssertThrowsError(try FileScanner.scan(mount, onDevice: FileScanner.directoryDevice(parent.path))) { error in
+            guard case ScanError.filesystem(_, EXDEV) = error else { return XCTFail("Expected volume boundary: \(error)") }
+        }
     }
 
     func testParallelScanMatchesSerialAndCancels() throws {
@@ -340,7 +386,8 @@ final class FileTreeTests: XCTestCase {
             paths: [root.appendingPathComponent("a/deep").path], token: ScanToken())
         XCTAssertTrue(refreshed.root.node(at: ["a"][...])!.isLink)
         XCTAssertNil(refreshed.root.node(at: ["a", "deep"][...]))
-        XCTAssertEqual(refreshed.root.logicalBytes, Int64(outside.path.utf8.count))
+        XCTAssertEqual(refreshed.root.logicalBytes, 0)
+        XCTAssertEqual(refreshed.root.allocatedBytes, 0)
     }
 
     @MainActor
@@ -382,7 +429,7 @@ final class FileTreeTests: XCTestCase {
     @MainActor
     func testTreemapAccessibility() {
         let canvas = TreemapCanvas(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
-        let file = FileNode(name: "Accessible.txt", logical: 100)
+        let file = FileNode(name: "Accessible.txt", allocated: 100)
         canvas.nodes = [file]
         var activated = false
         canvas.activate = { activated = $0 === file }
@@ -520,21 +567,21 @@ final class FileTreeTests: XCTestCase {
     }
 
     func testTreemapAreaAndDrawingBudget() {
-        let nodes = (1...10_000).map { FileNode(name: "file\($0)", logical: Int64($0)) }
-            .sorted { $0.logicalBytes > $1.logicalBytes }
+        let nodes = (1...10_000).map { FileNode(name: "file\($0)", allocated: Int64($0)) }
+            .sorted { $0.allocatedBytes > $1.allocatedBytes }
         let bounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
-        let tiles = TreemapLayout.layout(nodes, metric: .logical, in: bounds)
+        let tiles = TreemapLayout.layout(nodes, in: bounds)
         XCTAssertEqual(tiles.count, TreemapLayout.tileLimit)
         XCTAssertEqual(tiles.reduce(0) { $0 + $1.rect.width * $1.rect.height }, bounds.width * bounds.height, accuracy: 0.001)
-        XCTAssertEqual(tiles.reduce(0) { $0 + $1.bytes }, nodes.reduce(0) { $0 + $1.logicalBytes })
+        XCTAssertEqual(tiles.reduce(0) { $0 + $1.bytes }, nodes.reduce(0) { $0 + $1.allocatedBytes })
         XCTAssertEqual(tiles.last!.groupedCount, nodes.count - TreemapLayout.tileLimit + 1)
         for tile in tiles {
             XCTAssertGreaterThan(tile.rect.width, 0)
             XCTAssertGreaterThan(tile.rect.height, 0)
             XCTAssertTrue(bounds.insetBy(dx: -0.001, dy: -0.001).contains(tile.rect))
         }
-        XCTAssertTrue(TreemapLayout.layout([FileNode(name: "empty")], metric: .logical, in: bounds).isEmpty)
-        XCTAssertTrue(TreemapLayout.layout(nodes, metric: .logical, in: .zero).isEmpty)
+        XCTAssertTrue(TreemapLayout.layout([FileNode(name: "empty")], in: bounds).isEmpty)
+        XCTAssertTrue(TreemapLayout.layout(nodes, in: .zero).isEmpty)
     }
 
     func testScanRefreshAndCancellation() throws {
@@ -550,7 +597,7 @@ final class FileTreeTests: XCTestCase {
         let scan = try FileScanner.scan(root)
         XCTAssertEqual(scan.root.fileCount, 4)
         XCTAssertEqual(scan.root.folderCount, 4)
-        XCTAssertEqual(scan.root.logicalBytes, 579 + Int64(root.path.utf8.count))
+        XCTAssertEqual(scan.root.logicalBytes, 579)
         XCTAssertTrue(scan.root.node(at: ["a", "loop"][...])!.isLink)
         XCTAssertEqual(scan.visited, 8)
         let untouched = scan.root.node(at: ["ab"][...])!
@@ -558,7 +605,7 @@ final class FileTreeTests: XCTestCase {
         try Data(repeating: 2, count: 1000).write(to: root.appendingPathComponent("a/deep/two"))
         let updated = try FileScanner.refresh(scan.root, at: root,
             paths: [root.appendingPathComponent("a/deep").path], token: ScanToken())
-        XCTAssertEqual(updated.root.logicalBytes, 1123 + Int64(root.path.utf8.count))
+        XCTAssertEqual(updated.root.logicalBytes, 1123)
         XCTAssertTrue(updated.root.node(at: ["ab"][...]) === untouched)
         XCTAssertEqual(updated.visited, 2)
         try fm.removeItem(at: root.appendingPathComponent("a/deep"))
@@ -570,7 +617,8 @@ final class FileTreeTests: XCTestCase {
         let paths: Set<String> = [root.appendingPathComponent("a").path,
             root.appendingPathComponent("a/deep").path, root.appendingPathComponent("ab").path,
             root.path + "-outside"]
-        XCTAssertEqual(ChangeBatch.minimalDirectories(paths, root: root.path, snapshot: scan.root),
+        XCTAssertEqual(ChangeBatch.minimalDirectories(paths, root: root.path, snapshot: scan.root,
+                                                      device: try FileScanner.directoryDevice(root.path)),
                        [root.appendingPathComponent("a").path, root.appendingPathComponent("ab").path])
         XCTAssertTrue(ChangeBatch.isInside("/Users/test", root: "/"))
         XCTAssertFalse(ChangeBatch.isInside("/Users/testing", root: "/Users/test"))
